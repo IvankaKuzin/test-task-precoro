@@ -1,17 +1,14 @@
 """Importing Xero expense accounts as options of the Chart of accounts field."""
 
-import html
-
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import get_settings
-from app.db import CustomFieldOption, Session
+from app.db import get_connection, CustomFieldOption, Session
 from app.xero import get_tenant_id, read_from_xero
 
-ACCOUNTS_URL = get_settings().xero_accounts_url
+ACCOUNTS_URL = get_settings().xero_api_url + "/Accounts"
 FIELD_ID = 12  # the Chart of accounts custom field
 
 router = APIRouter()
@@ -21,9 +18,11 @@ def get_options(tenant_id):
     with Session() as db:
         query = (
             select(CustomFieldOption)
-            .where(CustomFieldOption.field_id == FIELD_ID, CustomFieldOption.tenant_id == tenant_id)
-            .order_by(CustomFieldOption.code, CustomFieldOption.name)
+            .where(CustomFieldOption.field_id == FIELD_ID)
+            .order_by(CustomFieldOption.code, CustomFieldOption.name, CustomFieldOption.id)
         )
+        if tenant_id:  # None: not connected, show everything we have
+            query = query.where(CustomFieldOption.tenant_id == tenant_id)
         return db.scalars(query).all()
 
 
@@ -59,30 +58,16 @@ def import_accounts(tenant_id):
     return added, changed
 
 
-def accounts_page(tenant_id, message=""):
-    rows = "".join(
-        f"<tr><td>{o.id}</td><td>{html.escape(o.code or '')}</td><td>{html.escape(o.name)}</td></tr>"
-        for o in get_options(tenant_id)
-    )
-    return f"""
-        <p><a href="/">Home</a></p>
-        <h1>Chart of accounts</h1>
-        {message}
-        <form method="post" action="/accounts/import"><button>Import from Xero</button></form>
-        <table border="1">
-            <tr><th>ID</th><th>Code</th><th>Name</th></tr>
-            {rows}
-        </table>
-    """
+@router.get("/custom-fields/12/options")
+def options():
+    row = get_connection()
+    return [
+        {"id": o.id, "account_id": o.xero_account_id, "code": o.code, "name": o.name}
+        for o in get_options(row.tenant_id if row else None)
+    ]
 
 
-@router.get("/accounts", response_class=HTMLResponse)
-def accounts():
-    return accounts_page(get_tenant_id())
-
-
-@router.post("/accounts/import", response_class=HTMLResponse)
+@router.post("/accounts/import")
 def import_from_xero():
-    tenant_id = get_tenant_id()
-    added, changed = import_accounts(tenant_id)
-    return accounts_page(tenant_id, f"<p>Added: {added}, updated: {changed}</p>")
+    added, changed = import_accounts(get_tenant_id())
+    return {"added": added, "updated": changed}

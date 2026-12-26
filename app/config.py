@@ -16,8 +16,7 @@ class Settings(BaseSettings):
     xero_token_url: str
     xero_revoke_url: str
     xero_connections_url: str
-    xero_contacts_url: str
-    xero_accounts_url: str
+    xero_api_url: str = "https://api.xero.com/api.xro/2.0"
 
 @lru_cache
 def get_settings() -> Settings:

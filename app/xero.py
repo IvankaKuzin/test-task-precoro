@@ -153,8 +153,7 @@ def home():
         return '<p>Not connected</p> <a href="/xero/connect">Connect to Xero</a>'
     return f"""
         <p>Connected to {html.escape(organisation)}</p>
-        <p><a href="/suppliers">Suppliers</a></p>
-        <p><a href="/accounts">Chart of accounts</a></p>
+        <p><a href="/docs">Suppliers and accounts (API)</a></p>
         <form method="post" action="/xero/disconnect"><button>Disconnect</button></form>
     """
 

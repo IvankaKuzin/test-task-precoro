@@ -1,19 +1,18 @@
 """Importing suppliers from Xero contacts."""
 
-import html
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Form, Query
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Query
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import get_settings
-from app.db import Session, Supplier
+from app.db import get_connection, Session, Supplier
 from app.xero import get_tenant_id, read_from_xero
 
-CONTACTS_URL = get_settings().xero_contacts_url
+CONTACTS_URL = get_settings().xero_api_url + "/Contacts"
 PAGE_SIZE = 100
 IDS_PER_REQUEST = 50  # keeps the URL short
 
@@ -22,7 +21,9 @@ router = APIRouter()
 
 def get_suppliers(tenant_id):
     with Session() as db:
-        query = select(Supplier).where(Supplier.tenant_id == tenant_id).order_by(Supplier.name)
+        query = select(Supplier).order_by(Supplier.name, Supplier.id)
+        if tenant_id:  # None: not connected, show everything we have
+            query = query.where(Supplier.tenant_id == tenant_id)
         return db.scalars(query).all()
 
 
@@ -62,31 +63,31 @@ def supplier_fields(contact):
 
 
 def import_contacts(tenant_id, contact_ids):
-    """Returns three lists: imported names, already imported names, IDs not found."""
+    """Returns {contact_id: status}."""
     contact_ids = list(dict.fromkeys(contact_ids))  # removes repeats
-    existing = {s.xero_contact_id: s.name for s in get_suppliers(tenant_id)}
-    already = [existing[i] for i in contact_ids if i in existing]
-    new_ids = [i for i in contact_ids if i not in existing]
-    contacts = get_contacts_by_ids(tenant_id, new_ids)
+    existing = {s.xero_contact_id for s in get_suppliers(tenant_id)}
+    contacts = get_contacts_by_ids(tenant_id, contact_ids)  # also checks we still have access
 
-    imported, not_found = [], []
+    results = {}
     with Session.begin() as db:
-        for contact_id in new_ids:
+        for contact_id in contact_ids:
+            if contact_id in existing:
+                results[contact_id] = "already_imported"
+                continue
             contact = contacts.get(contact_id)
             if contact is None or contact["ContactStatus"] != "ACTIVE":
-                not_found.append(contact_id)
+                results[contact_id] = "not_found"
                 continue
-            fields = supplier_fields(contact)
             # does nothing if another request has just imported this contact
             statement = (
                 insert(Supplier)
-                .values(tenant_id=tenant_id, xero_contact_id=contact_id, **fields)
+                .values(tenant_id=tenant_id, xero_contact_id=contact_id, **supplier_fields(contact))
                 .on_conflict_do_nothing(index_elements=["tenant_id", "xero_contact_id"])
                 .returning(Supplier.id)
             )
             added = db.scalar(statement) is not None
-            (imported if added else already).append(fields["name"])
-    return imported, already, not_found
+            results[contact_id] = "imported" if added else "already_imported"
+    return results
 
 
 def refresh_suppliers(tenant_id):
@@ -112,82 +113,41 @@ def refresh_suppliers(tenant_id):
     return changed, not_found
 
 
-def suppliers_page(tenant_id, message=""):
-    rows = "".join(
-        f"<tr><td>{s.id}</td><td>{html.escape(s.name)}</td>"
-        f"<td>{html.escape(s.email or '')}</td>"
-        f"<td>{html.escape(s.tax_number or '')}</td>"
-        f"<td>{html.escape(s.default_currency or '')}</td></tr>"
-        for s in get_suppliers(tenant_id)
-    )
-    return f"""
-        <p><a href="/">Home</a> | <a href="/xero/contacts">Import from Xero</a></p>
-        <h1>Suppliers</h1>
-        {message}
-        <form method="post" action="/suppliers/refresh"><button>Update from Xero</button></form>
-        <table border="1">
-            <tr><th>ID</th><th>Name</th><th>Email</th><th>Tax number</th><th>Currency</th></tr>
-            {rows}
-        </table>
-    """
+class ImportRequest(BaseModel):
+    contact_ids: list[UUID]
 
 
-@router.get("/suppliers", response_class=HTMLResponse)
+@router.get("/suppliers")
 def suppliers():
-    return suppliers_page(get_tenant_id())
+    row = get_connection()
+    return [
+        {"id": s.id, "contact_id": s.xero_contact_id, "name": s.name, "email": s.email,
+         "tax_number": s.tax_number, "currency": s.default_currency}
+        for s in get_suppliers(row.tenant_id if row else None)
+    ]
 
 
-@router.get("/xero/contacts", response_class=HTMLResponse)
+@router.get("/suppliers/contacts")
 def contacts(page: Annotated[int, Query(ge=1)] = 1):
     tenant_id = get_tenant_id()
-    contacts, page_count = get_contacts_page(tenant_id, page)
+    found, page_count = get_contacts_page(tenant_id, page)
     imported = {s.xero_contact_id for s in get_suppliers(tenant_id)}
-
-    items = ""
-    for contact in contacts:
-        name = html.escape(contact["Name"])
-        if contact["ContactID"] in imported:
-            items += f"<li>{name} (already imported)</li>"
-        else:
-            value = html.escape(contact["ContactID"])
-            items += f'<li><label><input type="checkbox" name="contact_id" value="{value}"> {name}</label></li>'
-
-    links = []
-    if page > 1:
-        links.append(f'<a href="/xero/contacts?page={page - 1}">Previous</a>')
-    if page < page_count:
-        links.append(f'<a href="/xero/contacts?page={page + 1}">Next</a>')
-
-    return f"""
-        <p><a href="/">Home</a> | <a href="/suppliers">Suppliers</a></p>
-        <h1>Xero contacts</h1>
-        <form method="post" action="/suppliers/import">
-            <ul>{items}</ul>
-            <button>Import selected</button>
-        </form>
-        <p>Page {page} of {max(page_count, 1)} {" ".join(links)}</p>
-    """
+    return {
+        "contacts": [
+            {"contact_id": c["ContactID"], "name": c["Name"], "imported": c["ContactID"] in imported}
+            for c in found
+        ],
+        "has_more": page < page_count,
+    }
 
 
-@router.post("/suppliers/import", response_class=HTMLResponse)
-def import_suppliers(contact_id: Annotated[list[UUID], Form()] = []):
-    tenant_id = get_tenant_id()
-    imported, already, not_found = import_contacts(tenant_id, [str(i) for i in contact_id])
-
-    message = f"<p>Imported: {len(imported)}</p>"
-    if already:
-        message += f"<p>Already imported: {html.escape(', '.join(already))}</p>"
-    if not_found:
-        message += f"<p>Not found among active contacts: {', '.join(not_found)}</p>"
-    return suppliers_page(tenant_id, message)
+@router.post("/suppliers/import")
+def import_suppliers(body: ImportRequest):
+    results = import_contacts(get_tenant_id(), [str(i) for i in body.contact_ids])
+    return {"results": [{"contact_id": i, "status": s} for i, s in results.items()]}
 
 
-@router.post("/suppliers/refresh", response_class=HTMLResponse)
+@router.post("/suppliers/refresh")
 def refresh():
-    tenant_id = get_tenant_id()
-    changed, not_found = refresh_suppliers(tenant_id)
-
-    message = f"<p>Updated: {changed}</p>"
-    if not_found:
-        message += f"<p>No longer found in Xero: {html.escape(', '.join(not_found))}</p>"
-    return suppliers_page(tenant_id, message)
+    changed, not_found = refresh_suppliers(get_tenant_id())
+    return {"updated": changed, "not_found": not_found}
