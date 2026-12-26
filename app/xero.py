@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from cryptography.fernet import Fernet
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import get_settings
@@ -17,12 +17,12 @@ settings = get_settings()
 CLIENT_ID = settings.xero_client_id
 CLIENT_SECRET = settings.xero_client_secret.get_secret_value()
 REDIRECT_URI = settings.xero_redirect_uri
+AUTHORIZE_URL = settings.xero_authorize_url
+TOKEN_URL = settings.xero_token_url
+REVOKE_URL = settings.xero_revoke_url
+CONNECTIONS_URL = settings.xero_connections_url
 fernet = Fernet(settings.token_encryption_key.get_secret_value())  # encrypts tokens
 
-AUTHORIZE_URL = "https://login.xero.com/identity/connect/authorize"
-TOKEN_URL = "https://identity.xero.com/connect/token"
-REVOKE_URL = "https://identity.xero.com/connect/revocation"
-CONNECTIONS_URL = "https://api.xero.com/connections"
 SCOPES = "offline_access accounting.invoices accounting.contacts.read accounting.settings.read"
 
 router = APIRouter()
@@ -49,18 +49,23 @@ def expiry_time(tokens):
     return datetime.now(timezone.utc) + timedelta(seconds=tokens["expires_in"])
 
 
-def get_access_token():
-    """Returns a working access token, or None if we are not connected."""
+def get_access_token(rejected=None):
+    """Returns a working access token, or None if we are not connected.
+
+    rejected: a token Xero answered 401 to, so it must be replaced.
+    """
     with Session.begin() as db:  # changes are saved at the end of this block
         # with_for_update: two requests can't refresh at the same time
         row = db.get(XeroConnection, 1, with_for_update=True)
         if row is None:
             return None
 
-        if row.expires_at > datetime.now(timezone.utc) + timedelta(seconds=60):
-            return decrypt(row.access_token)
+        current = decrypt(row.access_token)
+        fresh = row.expires_at > datetime.now(timezone.utc) + timedelta(seconds=60)
+        if fresh and current != rejected:
+            return current
 
-        # The access token is old, so get new tokens
+        # The access token is old or rejected, so get new tokens
         response = ask_for_tokens({
             "grant_type": "refresh_token",
             "refresh_token": decrypt(row.refresh_token),
@@ -89,6 +94,12 @@ def get_organisation():
             return None
         # Ask Xero: the user could have disconnected us on Xero's side
         response = get_connections(access_token)
+        if response.status_code == 401:
+            # The token may have stopped working early: refresh and try once more
+            access_token = get_access_token(rejected=access_token)
+            if access_token is None:
+                return None
+            response = get_connections(access_token)
         if response.status_code != 401:
             response.raise_for_status()
             if any(c["tenantId"] == row.tenant_id for c in response.json()):
@@ -104,14 +115,14 @@ def get_organisation():
 def home():
     organisation = get_organisation()
     if organisation is None:
-        return '<p>Not connected</p> <a href="/connect">Connect to Xero</a>'
+        return '<p>Not connected</p> <a href="/xero/connect">Connect to Xero</a>'
     return f"""
         <p>Connected to {html.escape(organisation)}</p>
-        <form method="post" action="/disconnect"><button>Disconnect</button></form>
+        <form method="post" action="/xero/disconnect"><button>Disconnect</button></form>
     """
 
 
-@router.get("/connect")
+@router.get("/xero/connect")
 def connect():
     state = secrets.token_urlsafe(32)  # random value to check in the callback
     url = httpx.URL(AUTHORIZE_URL, params={
@@ -126,26 +137,35 @@ def connect():
     return response
 
 
+@router.get("/xero/status")
+def xero_status():
+    organisation = get_organisation()  # also checks with Xero
+    return {"connected": organisation is not None, "organisation": organisation}
+
+
 @router.get("/xero/callback")
 def callback(request: Request, code: str = "", state: str = ""):
     if not state or state != request.cookies.get("state"):
         return HTMLResponse("Wrong state. <a href='/'>Try again</a>", status_code=400)
     if not code:
-        return RedirectResponse("/")  # the user pressed Cancel
+        return RedirectResponse("/", status_code=303)  # the user pressed Cancel
 
-    # Exchange the code for tokens
-    response = ask_for_tokens({
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": REDIRECT_URI,
-    })
-    response.raise_for_status()
-    tokens = response.json()
+    try:
+        # Exchange the code for tokens
+        response = ask_for_tokens({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": REDIRECT_URI,
+        })
+        response.raise_for_status()
+        tokens = response.json()
 
-    # Find which organisation was connected (the newest one)
-    response = get_connections(tokens["access_token"])
-    response.raise_for_status()
-    organisation = max(response.json(), key=lambda c: c["updatedDateUtc"])
+        # Find which organisation was connected (the newest one)
+        response = get_connections(tokens["access_token"])
+        response.raise_for_status()
+        organisation = max(response.json(), key=lambda c: c.get("updatedDateUtc", ""))
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not connect to Xero. Please try again.")
 
     save_connection(XeroConnection(
         id=1,
@@ -155,19 +175,24 @@ def callback(request: Request, code: str = "", state: str = ""):
         refresh_token=encrypt(tokens["refresh_token"]),
         expires_at=expiry_time(tokens),
     ))
-    return RedirectResponse("/")
+    response = RedirectResponse("/", status_code=303)
+    response.delete_cookie("state")  # each state works only once
+    return response
 
 
-@router.post("/disconnect")
+@router.post("/xero/disconnect")
 def disconnect():
     row = get_connection()
     if row:
         # Revoking the token also removes the connection on Xero's side
-        response = httpx.post(
-            REVOKE_URL,
-            data={"token": decrypt(row.refresh_token)},
-            auth=(CLIENT_ID, CLIENT_SECRET),
-        )
-        response.raise_for_status()
+        try:
+            response = httpx.post(
+                REVOKE_URL,
+                data={"token": decrypt(row.refresh_token)},
+                auth=(CLIENT_ID, CLIENT_SECRET),
+            )
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise HTTPException(502, "Could not disconnect from Xero. Please try again.")
         delete_connection()
     return RedirectResponse("/", status_code=303)

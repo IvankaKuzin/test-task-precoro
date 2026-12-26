@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     xero_redirect_uri: str
     database_url: str
     token_encryption_key: SecretStr
-
+    xero_authorize_url: str
+    xero_token_url: str
+    xero_revoke_url: str
+    xero_connections_url: str
 
 @lru_cache
 def get_settings() -> Settings:
