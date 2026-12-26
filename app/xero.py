@@ -3,6 +3,7 @@
 import html
 import secrets
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import httpx
 from cryptography.fernet import Fernet
@@ -90,31 +91,70 @@ def get_tenant_id():
     return row.tenant_id
 
 
+def request_xero(method, url, tenant_id, params=None, json=None, headers=None):
+    """Sends a request to the Xero API and returns the response."""
+    rejected = None
+    for _ in range(2):  # the second try is with a new token
+        access_token = get_access_token(rejected=rejected)
+        if access_token is None:
+            raise HTTPException(409, "Not connected to Xero.")
+        all_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Xero-tenant-id": tenant_id,
+            "Accept": "application/json",
+            **(headers or {}),
+        }
+        response = httpx.request(
+            method, url, params=params, json=json, headers=all_headers, timeout=30
+        )
+        if response.status_code != 401:
+            break
+        rejected = access_token
+
+    if response.status_code == 429:  # too many requests
+        seconds = response.headers.get("Retry-After", "60")
+        raise HTTPException(503, f"Xero is busy. Please try again in {seconds} seconds.")
+    return response
+
+
 def read_from_xero(url, tenant_id, params=None):
     """Sends a GET request to the Xero API and returns the JSON."""
     try:
-        rejected = None
-        for _ in range(2):  # the second try is with a new token
-            access_token = get_access_token(rejected=rejected)
-            if access_token is None:
-                raise HTTPException(409, "Not connected to Xero.")
-            headers = {
-                "Authorization": f"Bearer {access_token}",
-                "Xero-tenant-id": tenant_id,
-                "Accept": "application/json",
-            }
-            response = httpx.get(url, params=params, headers=headers, timeout=30)
-            if response.status_code != 401:
-                break
-            rejected = access_token
-
-        if response.status_code == 429:  # too many requests
-            seconds = response.headers.get("Retry-After", "60")
-            raise HTTPException(503, f"Xero is busy. Please try again in {seconds} seconds.")
+        response = request_xero("GET", url, tenant_id, params=params)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPError:
         raise HTTPException(502, "Could not read from Xero. Please try again.")
+
+
+def error_messages(response):
+    """Returns what Xero says is wrong."""
+    try:
+        data = response.json()
+        messages = [
+            error["Message"]
+            for element in data.get("Elements", [])
+            for error in element.get("ValidationErrors", [])
+        ]
+        return messages or [data.get("Message") or data.get("Detail") or response.text]
+    except ValueError:  # the answer is not JSON
+        return [response.text]
+
+
+def write_to_xero(url, tenant_id, body, params=None, idempotency_key=None):
+    """Sends a POST request to the Xero API and returns the JSON, amounts as Decimal."""
+    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+    try:
+        response = request_xero("POST", url, tenant_id, params, body, headers)
+        if response.status_code == 400:
+            raise HTTPException(422, {
+                "message": "Xero did not accept the data.",
+                "errors": error_messages(response),
+            })
+        response.raise_for_status()
+        return response.json(parse_float=Decimal)
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not send to Xero. Please try again.")
 
 
 def get_organisation():
@@ -154,6 +194,7 @@ def home():
     return f"""
         <p>Connected to {html.escape(organisation)}</p>
         <p><a href="/docs">Suppliers and accounts (API)</a></p>
+        <p><a href="/invoices">Invoices</a></p>
         <form method="post" action="/xero/disconnect"><button>Disconnect</button></form>
     """
 

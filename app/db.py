@@ -48,6 +48,16 @@ class CustomFieldOption(Base):
     name: Mapped[str]
 
 
+class BillLink(Base):
+    """Which Xero bill a Precoro invoice became."""
+
+    __tablename__ = "bill_link"
+
+    tenant_id: Mapped[str] = mapped_column(primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)  # Precoro's ID
+    xero_invoice_id: Mapped[str]
+
+
 engine = create_engine(get_settings().database_url)
 Session = sessionmaker(engine, expire_on_commit=False)
 
