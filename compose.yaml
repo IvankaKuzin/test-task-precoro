@@ -1,5 +1,7 @@
 services:
   db:
+    ports:
+      - "5432:5432"
     image: postgres:18
     env_file: .env
     volumes:
@@ -20,6 +22,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log"
 
 volumes:
   pgdata:
