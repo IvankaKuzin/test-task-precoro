@@ -82,6 +82,41 @@ def get_access_token(rejected=None):
         return tokens["access_token"]
 
 
+def get_tenant_id():
+    """Returns the ID of the connected organisation."""
+    row = get_connection()
+    if row is None:
+        raise HTTPException(409, "Not connected to Xero.")
+    return row.tenant_id
+
+
+def read_from_xero(url, tenant_id, params=None):
+    """Sends a GET request to the Xero API and returns the JSON."""
+    try:
+        rejected = None
+        for _ in range(2):  # the second try is with a new token
+            access_token = get_access_token(rejected=rejected)
+            if access_token is None:
+                raise HTTPException(409, "Not connected to Xero.")
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Xero-tenant-id": tenant_id,
+                "Accept": "application/json",
+            }
+            response = httpx.get(url, params=params, headers=headers, timeout=30)
+            if response.status_code != 401:
+                break
+            rejected = access_token
+
+        if response.status_code == 429:  # too many requests
+            seconds = response.headers.get("Retry-After", "60")
+            raise HTTPException(503, f"Xero is busy. Please try again in {seconds} seconds.")
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPError:
+        raise HTTPException(502, "Could not read from Xero. Please try again.")
+
+
 def get_organisation():
     """Returns the organisation name, or None if we are not connected."""
     row = get_connection()
@@ -118,6 +153,8 @@ def home():
         return '<p>Not connected</p> <a href="/xero/connect">Connect to Xero</a>'
     return f"""
         <p>Connected to {html.escape(organisation)}</p>
+        <p><a href="/suppliers">Suppliers</a></p>
+        <p><a href="/accounts">Chart of accounts</a></p>
         <form method="post" action="/xero/disconnect"><button>Disconnect</button></form>
     """
 
