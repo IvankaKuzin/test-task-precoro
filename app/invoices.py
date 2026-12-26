@@ -2,23 +2,78 @@
 
 import hashlib
 import json
+import time
+import uuid
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session as BoundSession
 
 from app.accounts import FIELD_ID
 from app.config import get_settings
-from app.db import BillLink, CustomFieldOption, Session, Supplier
-from app.xero import get_tenant_id, write_to_xero
+from app.db import (
+    BillLink, CustomFieldOption, engine, get_connection, SendAttempt, Session, Supplier,
+)
+from app.xero import read_from_xero, write_to_xero, XeroError
 
 INVOICES_URL = get_settings().xero_api_url + "/Invoices"
 
-router = APIRouter()
+GONE = ("VOIDED", "DELETED")  # Xero never changes such a bill again
+NOT_GONE = "DRAFT,SUBMITTED,AUTHORISED,PAID"
+WRITE_TRIES = 3  # when Xero answers 500
+NO_RESULT = "No result was recorded for this attempt."
+
+
+def record_invalid_request(body, errors):
+    """Keeps a failed attempt for an invoice we could not even read."""
+    if not isinstance(body, dict) or body.get("entity_type") != "invoice":
+        return
+    invoice_id = body.get("id")
+    if type(invoice_id) is not int or not 0 < invoice_id < 2**31:
+        return  # we can't tell which invoice this is
+    row = get_connection()
+    messages = [
+        ".".join(str(part) for part in error["loc"][1:]) + ": " + error["msg"]
+        for error in errors
+    ]
+    with Session.begin() as db:
+        db.add(SendAttempt(
+            tenant_id=row.tenant_id if row else None, invoice_id=invoice_id,
+            outcome="failed", messages=messages,
+        ))
+
+
+class RecordingRoute(APIRoute):
+    """Records requests to send an invoice that fail validation."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as error:
+                if request.url.path == "/invoices/send":
+                    try:
+                        body = await request.json()
+                    except ValueError:
+                        body = None
+                    await run_in_threadpool(record_invalid_request, body, error.errors())
+                raise
+
+        return handle
+
+
+router = APIRouter(route_class=RecordingRoute)
 
 # the text is sent exactly as pasted, so amounts stay exact
 PAGE = """
@@ -29,6 +84,8 @@ PAGE = """
 <h1>Send an invoice to Xero</h1>
 <p><label for="invoice">Precoro invoice (JSON)</label></p>
 <textarea id="invoice" rows="25" cols="90" spellcheck="false"></textarea>
+<p><label><input type="checkbox" id="replace">
+  If the bill was voided or deleted in Xero, create a new one</label></p>
 <p><button id="send">Send to Xero</button></p>
 <pre id="result" style="white-space: pre-wrap"></pre>
 <script>
@@ -39,7 +96,8 @@ PAGE = """
     button.disabled = true;  // no double sends
     result.textContent = "Sending...";
     try {
-      const response = await fetch("/invoices/send", {
+      const replace = document.getElementById("replace").checked;
+      const response = await fetch("/invoices/send?replace_voided=" + replace, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: document.getElementById("invoice").value,
@@ -156,10 +214,155 @@ def build_bill(invoice, contact_id, account_ids):
     return bill
 
 
-def idempotency_key(tenant_id, invoice_id, bill):
-    """The same new bill always gets the same key, so a retry can't create it twice."""
-    text = json.dumps([tenant_id, invoice_id, bill], sort_keys=True)
+def idempotency_key(tenant_id, invoice_id, bill, replaced, error_answers):
+    """The same new bill gets the same key, so a quick retry can't create it twice.
+
+    Xero also keeps error answers under a key, so after one we need a new key.
+    """
+    text = json.dumps([tenant_id, invoice_id, bill, replaced, error_answers], sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def get_bill(tenant_id, bill_id):
+    return read_from_xero(f"{INVOICES_URL}/{bill_id}", tenant_id)["Invoices"][0]
+
+
+def find_sent_bill(tenant_id, sent):
+    """Looks for the bill of a create request whose result we never learned.
+
+    Returns its InvoiceID, or None if Xero does not have it.
+    """
+    ids, page = [], 1
+    while True:
+        bills = read_from_xero(INVOICES_URL, tenant_id, {
+            "ContactIDs": sent["contact_id"],
+            "Statuses": NOT_GONE,
+            "where": 'Type=="ACCPAY"',
+            "page": page,
+            "pageSize": 100,
+        })["Invoices"]
+        ids += [b["InvoiceID"] for b in bills if b.get("InvoiceNumber") == sent["number"]]
+        if len(bills) < 100:
+            break
+        page += 1
+
+    if not ids:
+        return None
+    if sent["url"]:  # the link to Precoro shows which bill is ours
+        ids = [i for i in ids if get_bill(tenant_id, i).get("Url") == sent["url"]]
+    if len(ids) != 1:
+        raise HTTPException(409, (
+            f"Xero already has a bill numbered {sent['number']} for this supplier, and the app "
+            "can't tell whether it is this invoice. Nothing was sent. Check the bill in Xero."
+        ))
+    return ids[0]
+
+
+@contextmanager
+def invoice_lock(tenant_id, invoice_id):
+    """One send of an invoice at a time. Yields a session that may commit while locked."""
+    lock = func.hashtextextended(f"{tenant_id}:{invoice_id}", 0)
+    with engine.connect() as connection:
+        connection.execute(select(func.pg_advisory_lock(lock)))
+        connection.commit()
+        try:
+            with BoundSession(connection, expire_on_commit=False) as db:
+                yield db
+        finally:
+            connection.rollback()
+            connection.execute(select(func.pg_advisory_unlock(lock)))
+            connection.commit()
+
+
+def earlier_attempts(db, attempt):
+    query = select(SendAttempt).where(
+        SendAttempt.tenant_id == attempt.tenant_id,
+        SendAttempt.invoice_id == attempt.invoice_id,
+        SendAttempt.id != attempt.id,
+    )
+    return db.scalars(query).all()
+
+
+def save_link(db, tenant_id, invoice_id, xero_invoice_id):
+    return db.merge(BillLink(
+        tenant_id=tenant_id, invoice_id=invoice_id, xero_invoice_id=xero_invoice_id,
+    ))
+
+
+def push_invoice(db, attempt, invoice, replace_voided):
+    """Creates or updates the bill. Returns Xero's copy of it."""
+    tenant_id = attempt.tenant_id
+    if tenant_id is None:
+        raise HTTPException(409, "Not connected to Xero.")
+    link = db.get(BillLink, (tenant_id, invoice.id))
+    attempt.action = "update" if link else "create"
+    contact_id, account_ids = find_links(invoice, tenant_id)  # check first
+    bill = build_bill(invoice, contact_id, account_ids)
+    earlier = earlier_attempts(db, attempt)
+
+    # Did an earlier create work without us learning about it?
+    found = None
+    unknown = {json.dumps(a.sent, sort_keys=True) for a in earlier if a.maybe_created}
+    for sent in unknown:
+        found = find_sent_bill(tenant_id, json.loads(sent))
+        if found:
+            link = save_link(db, tenant_id, invoice.id, found)
+            attempt.action = "update"
+            db.commit()  # the bill exists, keep its ID whatever happens next
+            break
+
+    replaced = None
+    if link and not found and get_bill(tenant_id, link.xero_invoice_id)["Status"] in GONE:
+        if not replace_voided:
+            raise HTTPException(409, (
+                "The bill was voided or deleted in Xero, so it can't be updated. "
+                "Nothing was sent. To create a new bill, send the invoice again "
+                "with replace_voided=true."
+            ))
+        replaced = link.xero_invoice_id
+        attempt.action = "create"
+
+    error_answers = sum(a.error_answers for a in earlier)
+    for number in range(1, WRITE_TRIES + 1):
+        creating = attempt.action == "create"
+        if creating:
+            bill.pop("InvoiceID", None)
+            key = idempotency_key(
+                tenant_id, invoice.id, bill, replaced, error_answers + attempt.error_answers
+            )
+            attempt.maybe_created = True  # until Xero tells us
+            attempt.sent = {
+                "contact_id": contact_id, "number": bill["InvoiceNumber"], "url": invoice.url,
+            }
+        else:
+            bill["InvoiceID"] = link.xero_invoice_id  # Xero updates this bill
+            key = uuid.uuid4().hex  # repeating an update does no harm
+        db.commit()  # saved before the call, in case we never get to see the answer
+
+        try:
+            return write_to_xero(INVOICES_URL, tenant_id, bill, key, {"unitdp": 4})["Invoices"][0]
+        except XeroError as error:
+            if not error.maybe_done:
+                attempt.maybe_created = False
+            if error.xero_status in (400, 500):
+                attempt.error_answers += 1
+            if error.xero_status != 500 or number == WRITE_TRIES:
+                raise
+        time.sleep(number)
+        if creating:  # the 500 may have come after the bill was saved
+            found = find_sent_bill(tenant_id, attempt.sent)
+            if found:
+                link = save_link(db, tenant_id, invoice.id, found)
+                attempt.action = "update"
+
+
+def error_list(error):
+    """Returns the reasons in an HTTPException as a list of texts."""
+    if isinstance(error, XeroError):
+        return error.errors
+    if isinstance(error.detail, dict):
+        return error.detail.get("missing") or [error.detail["message"]]
+    return [error.detail]
 
 
 def check_total(xero_total, precoro_sum):
@@ -184,33 +387,78 @@ def invoices_page():
 
 
 @router.post("/invoices/send")
-def send_invoice(invoice: Invoice):
-    tenant_id = get_tenant_id()
-    contact_id, account_ids = find_links(invoice, tenant_id)  # check first
-    bill = build_bill(invoice, contact_id, account_ids)
+def send_invoice(invoice: Invoice, replace_voided: bool = False):
+    row = get_connection()
+    tenant_id = row.tenant_id if row else None
 
-    with Session.begin() as db:
-        # one send of this invoice at a time, the lock is released at the end of the block
-        lock = func.hashtextextended(f"{tenant_id}:{invoice.id}", 0)
-        db.execute(select(func.pg_advisory_xact_lock(lock)))
+    with invoice_lock(tenant_id, invoice.id) as db:
+        # Saved as failed first, so no request to send is ever lost
+        attempt = SendAttempt(
+            tenant_id=tenant_id, invoice_id=invoice.id,
+            outcome="failed", messages=[NO_RESULT],
+        )
+        db.add(attempt)
+        db.commit()
 
-        link = db.get(BillLink, (tenant_id, invoice.id))
-        key = None
-        if link:
-            bill["InvoiceID"] = link.xero_invoice_id  # Xero updates this bill
-        else:
-            key = idempotency_key(tenant_id, invoice.id, bill)
+        try:
+            saved = push_invoice(db, attempt, invoice, replace_voided)
+        except HTTPException as error:
+            attempt.messages = error_list(error)
+            db.commit()
+            raise
 
-        data = write_to_xero(INVOICES_URL, tenant_id, bill, {"unitdp": 4}, key)
-        saved = data["Invoices"][0]
-
-        if link is None:
-            db.add(BillLink(
-                tenant_id=tenant_id, invoice_id=invoice.id, xero_invoice_id=saved["InvoiceID"],
-            ))
+        save_link(db, tenant_id, invoice.id, saved["InvoiceID"])
+        for old in earlier_attempts(db, attempt):
+            old.maybe_created = False  # we know the bill now
+        attempt.maybe_created = False
+        attempt.outcome = "integrated"
+        attempt.messages = []
+        db.commit()
 
     return {
-        "action": "updated" if link else "created",
+        "action": "created" if attempt.action == "create" else "updated",
         "xero_invoice_id": saved["InvoiceID"],
         "total": check_total(Decimal(str(saved["Total"])), invoice.sum),
+    }
+
+
+@router.get("/invoices/{invoice_id}/status")
+def invoice_status(invoice_id: Annotated[int, Path(gt=0, lt=2**31)]):
+    row = get_connection()
+    with Session() as db:
+        if row:
+            tenant_id = row.tenant_id
+        else:  # not connected: answer for the organisation it was last sent to
+            tenant_id = db.scalar(
+                select(SendAttempt.tenant_id)
+                .where(SendAttempt.invoice_id == invoice_id, SendAttempt.tenant_id.is_not(None))
+                .order_by(SendAttempt.id.desc())
+                .limit(1)
+            ) or db.scalar(
+                select(BillLink.tenant_id).where(BillLink.invoice_id == invoice_id).limit(1)
+            )
+        link = db.get(BillLink, (tenant_id, invoice_id)) if tenant_id else None
+        attempts = db.scalars(
+            select(SendAttempt)
+            .where(
+                SendAttempt.invoice_id == invoice_id,
+                # without an organisation: sent while not connected
+                (SendAttempt.tenant_id == tenant_id) | SendAttempt.tenant_id.is_(None),
+            )
+            .order_by(SendAttempt.id.desc())
+        ).all()
+
+    if attempts:
+        status = attempts[0].outcome
+    else:  # a link alone: the bill was sent before attempts were recorded
+        status = "integrated" if link else "not_integrated"
+    return {
+        "invoice_id": invoice_id,
+        "status": status,
+        "xero_invoice_id": link.xero_invoice_id if link else None,
+        "attempts": [
+            {"attempted_at": a.attempted_at, "action": a.action, "outcome": a.outcome,
+             "messages": a.messages}
+            for a in attempts
+        ],
     }

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, UniqueConstraint, create_engine
+from sqlalchemy import DateTime, func, JSON, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from app.config import get_settings
@@ -56,6 +56,26 @@ class BillLink(Base):
     tenant_id: Mapped[str] = mapped_column(primary_key=True)
     invoice_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)  # Precoro's ID
     xero_invoice_id: Mapped[str]
+
+
+class SendAttempt(Base):
+    """One request to send an invoice to Xero, and how it ended."""
+
+    __tablename__ = "send_attempt"
+
+    id: Mapped[int] = mapped_column(primary_key=True)  # also gives the order
+    tenant_id: Mapped[str | None]  # None: sent while not connected
+    invoice_id: Mapped[int] = mapped_column(index=True)  # Precoro's ID
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    action: Mapped[str | None]  # "create" or "update", None if it never got that far
+    outcome: Mapped[str]  # "integrated" or "failed"
+    messages: Mapped[list] = mapped_column(JSON)  # why it failed
+    # to recover when we don't know whether Xero saved a new bill
+    maybe_created: Mapped[bool] = mapped_column(default=False)
+    sent: Mapped[dict | None] = mapped_column(JSON)  # contact, number and URL of that bill
+    error_answers: Mapped[int] = mapped_column(default=0)  # idempotency keys used up
 
 
 engine = create_engine(get_settings().database_url)
