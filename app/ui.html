@@ -1,0 +1,224 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Precoro → Xero</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 0 auto; padding: 1rem; }
+  section { border: 1px solid #8886; border-radius: 8px; padding: 0 1rem 1rem; margin-bottom: 1rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  td, th { border-bottom: 1px solid #8884; padding: .25rem .5rem; text-align: left; }
+  textarea { width: 100%; box-sizing: border-box; font-family: monospace; }
+  pre { white-space: pre-wrap; }
+  button, select, input { margin: .25rem .25rem .25rem 0; padding: .3rem .6rem; }
+</style>
+<h1>Precoro → Xero</h1>
+
+<section>
+  <h2>1. Connection</h2>
+  <p id="connection">Checking…</p>
+  <a href="/xero/connect">Connect to Xero</a>
+  <button id="disconnect">Disconnect</button>
+  <button id="check">Check again</button>
+</section>
+
+<section>
+  <h2>2. Suppliers</h2>
+  <button id="load">Load Xero contacts</button>
+  <button id="previous">Previous</button>
+  <button id="next">Next</button>
+  <span id="page"></span>
+  <table id="contacts"></table>
+  <button id="import">Import selected</button>
+  <button id="refresh">Refresh imported</button>
+  <h3>Imported</h3>
+  <table id="suppliers"></table>
+</section>
+
+<section>
+  <h2>3. Chart of accounts</h2>
+  <button id="accounts">Import expense accounts</button>
+  <table id="options"></table>
+</section>
+
+<section>
+  <h2>4. Send an invoice</h2>
+  <p>
+    Supplier <select id="supplier"></select>
+    Account A <select id="first"></select>
+    Account B <select id="second"></select>
+    Currency <input id="currency" value="USD" size="4">
+    <button id="example">Fill example invoice</button>
+  </p>
+  <textarea id="invoice" rows="20" spellcheck="false"></textarea>
+  <label><input type="checkbox" id="replace"> Create a new bill if the old one was voided or deleted</label><br>
+  <button id="send">Send to Xero</button>
+</section>
+
+<section>
+  <h2>5. Status</h2>
+  Invoice ID <input id="id" value="73015" size="10">
+  <button id="status">Show status</button>
+</section>
+
+<h2>Last answer</h2>
+<pre id="result"></pre>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let page = 1;
+
+// Calls the app, shows the answer, returns the data or null on an error
+async function call(url, options, show = true) {
+  if (show) $("result").textContent = "Working…";
+  try {
+    const response = await fetch(url, options);
+    const data = await response.json();
+    if (show || !response.ok) {
+      $("result").textContent = response.status + "\n" + JSON.stringify(data, null, 2);
+    }
+    return response.ok ? data : null;
+  } catch {
+    $("result").textContent = "No answer from the app.";
+    return null;
+  }
+}
+
+const post = (url, body) => call(url, {
+  method: "POST",
+  headers: {"Content-Type": "application/json"},
+  body,
+});
+
+// Runs the action with the button disabled, so nothing is sent twice
+function onClick(id, action) {
+  $(id).onclick = async () => {
+    $(id).disabled = true;
+    try { await action(); } finally { $(id).disabled = false; }
+  };
+}
+
+// Text only, never innerHTML: names come from Xero
+function table(id, headings, rows) {
+  $(id).replaceChildren();
+  for (const [index, cells] of [headings, ...rows].entries()) {
+    const row = $(id).insertRow();
+    for (const value of cells) {
+      const cell = document.createElement(index ? "td" : "th");
+      cell.append(value ?? "");
+      row.append(cell);
+    }
+  }
+}
+
+function choices(id, items, label) {
+  const selected = $(id).value;
+  $(id).replaceChildren(...items.map((item) => new Option(label(item), item.id)));
+  if (items.some((item) => String(item.id) === selected)) $(id).value = selected;
+}
+
+async function showConnection() {
+  const data = await call("/xero/status", {}, false);
+  if (data) {
+    $("connection").textContent = data.connected
+      ? "Connected to " + data.organisation : "Not connected";
+  }
+}
+
+async function showImported() {
+  const suppliers = await call("/suppliers", {}, false);
+  if (suppliers) {
+    table("suppliers", ["ID", "Name", "Email", "Tax number", "Currency"],
+      suppliers.map((s) => [s.id, s.name, s.email, s.tax_number, s.currency]));
+    choices("supplier", suppliers, (s) => s.id + ": " + s.name);
+  }
+  const options = await call("/custom-fields/12/options", {}, false);
+  if (options) {
+    table("options", ["ID", "Code", "Name"], options.map((o) => [o.id, o.code, o.name]));
+    for (const id of ["first", "second"]) {
+      choices(id, options, (o) => o.id + ": " + o.name);
+    }
+    if ($("second").selectedIndex === 0 && options.length > 1) $("second").selectedIndex = 1;
+  }
+}
+
+async function showContacts(wanted) {
+  const data = await call("/suppliers/contacts?page=" + wanted, {}, false);
+  if (!data) return;
+  page = wanted;
+  $("page").textContent = "Page " + page;
+  $("previous").disabled = page === 1;
+  $("next").disabled = !data.has_more;
+  table("contacts", ["", "Contact", ""], data.contacts.map((c) => {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = c.contact_id;
+    return [box, c.name, c.imported ? "imported" : ""];
+  }));
+}
+
+// onClick would enable these two again, so they are wired directly
+$("previous").onclick = () => showContacts(page - 1);
+$("next").onclick = () => showContacts(page + 1);
+
+onClick("check", showConnection);
+onClick("disconnect", async () => {
+  $("result").textContent = "Working…";
+  const response = await fetch("/xero/disconnect", {method: "POST"});
+  $("result").textContent = response.ok ? "Disconnected." : await response.text();
+  await showConnection();
+  await showImported();
+});
+onClick("load", () => showContacts(1));
+onClick("import", async () => {
+  const ids = [...document.querySelectorAll("#contacts input:checked")].map((box) => box.value);
+  if (!ids.length) {
+    $("result").textContent = "Select at least one contact.";
+    return;
+  }
+  if (await post("/suppliers/import", JSON.stringify({contact_ids: ids}))) {
+    await showContacts(page);
+    await showImported();
+  }
+});
+onClick("refresh", async () => {
+  if (await post("/suppliers/refresh")) await showImported();
+});
+onClick("accounts", async () => {
+  if (await post("/accounts/import")) await showImported();
+});
+
+onClick("example", async () => {
+  if (!$("supplier").value || !$("first").value || !$("second").value) {
+    $("result").textContent = "Import a supplier and two accounts first.";
+    return;
+  }
+  const line = (id, name, description, quantity, price, net_sum, select) => ({
+    id, name, description, quantity, price, net_sum,
+    custom_fields: [{custom_field_id: 12, option_id: Number($(select).value)}],
+  });
+  $("invoice").value = JSON.stringify({
+    entity_type: "invoice", id: 73015, idn: "INV-2026-0042",
+    supplier_id: Number($("supplier").value), invoice_number: "PD-88213",
+    currency: $("currency").value, issue_date: "2026-12-01", due_date: "2026-12-31",
+    url: "https://precoro.example/invoices/73015", note: "Office refurbishment, December",
+    net_sum: "1287.50", tax_sum: "0.00", sum: "1287.50",
+    items: [
+      line(501, "Ergonomic office chair", "Model K2, black", "5", "189.90", "949.50", "first"),
+      line(502, "Printer paper A4", "Box of 5 reams", "8", "32.25", "258.00", "second"),
+      line(503, "Delivery and assembly", null, "2.5", "32.00", "80.00", "first"),
+    ],
+  }, null, 2);
+});
+
+// The text is sent exactly as written, so amounts stay exact
+onClick("send", async () => {
+  await post("/invoices/send?replace_voided=" + $("replace").checked, $("invoice").value);
+});
+onClick("status", async () => {
+  await call("/invoices/" + encodeURIComponent($("id").value) + "/status");
+});
+
+showConnection();
+showImported();
+</script>

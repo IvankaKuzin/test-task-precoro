@@ -1,28 +1,20 @@
 """Pages and endpoints for connecting to Xero."""
 
-import html
 import secrets
+from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from app.deps import Xero
 
 router = APIRouter()
 
 
-@router.get("/", response_class=HTMLResponse)
-def home(xero: Xero):
-    organisation = xero.get_organisation()
-    if organisation is None:
-        return '<p>Not connected</p> <a href="/xero/connect">Connect to Xero</a>'
-    return f"""
-        <p>Connected to {html.escape(organisation)}</p>
-        <p><a href="/docs">Suppliers and accounts (API)</a></p>
-        <p><a href="/invoices">Invoices</a></p>
-        <form method="post" action="/xero/disconnect"><button>Disconnect</button></form>
-    """
+@router.get("/", response_class=FileResponse)
+def home():
+    return FileResponse(Path(__file__).with_name("ui.html"))
 
 
 @router.get("/xero/connect")
