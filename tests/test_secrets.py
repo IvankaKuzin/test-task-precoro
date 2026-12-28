@@ -37,7 +37,7 @@ def test_no_secrets_in_logs_or_responses(client, xero, caplog, capfd):
 
 
 def git(*args):
-    result = subprocess.run(["git", "-C", str(ROOT), *args],
+    result = subprocess.run(["git", "-C", str(ROOT), *args], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, errors="replace")
     if result.returncode:
         pytest.skip("not a git repository with history")
@@ -61,5 +61,6 @@ def test_env_file_is_ignored_and_untracked():
     tracked = git("ls-files").splitlines()
     assert not [f for f in tracked
                 if Path(f).name.startswith(".env") and not f.endswith(".example")]
-    ignored = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", ".env"])
+    ignored = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", ".env"],
+                             stdin=subprocess.DEVNULL, capture_output=True)
     assert ignored.returncode == 0, ".env is not in .gitignore"

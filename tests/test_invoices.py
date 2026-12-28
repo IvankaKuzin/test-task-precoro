@@ -416,3 +416,10 @@ def test_show_response(connected, xero, world):
     world.document["supplier_id"] = 999999
     bad = connected.post(INVOICE_SEND, json=world.document)
     print("REFUSED", bad.status_code, bad.json())
+
+
+def test_id_too_big_for_the_database_is_refused(connected, xero, world):
+    world.document["id"] = 2**31
+    response = connected.post(INVOICE_SEND, json=world.document)
+    assert response.status_code == 422, response.text
+    assert xero.writes == []

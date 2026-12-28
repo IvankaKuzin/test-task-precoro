@@ -1,9 +1,7 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, func, JSON, UniqueConstraint, create_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
-
-from app.config import get_settings
+from sqlalchemy import DateTime, func, JSON, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
@@ -76,25 +74,3 @@ class SendAttempt(Base):
     maybe_created: Mapped[bool] = mapped_column(default=False)
     sent: Mapped[dict | None] = mapped_column(JSON)  # contact, number and URL of that bill
     error_answers: Mapped[int] = mapped_column(default=0)  # idempotency keys used up
-
-
-engine = create_engine(get_settings().database_url)
-Session = sessionmaker(engine, expire_on_commit=False)
-
-
-def get_connection():
-    """Returns the saved row, or None."""
-    with Session() as db:
-        return db.get(XeroConnection, 1)
-
-
-def save_connection(row):
-    with Session.begin() as db:
-        db.merge(row)  # inserts the row, or replaces the old one
-
-
-def delete_connection():
-    with Session.begin() as db:
-        row = db.get(XeroConnection, 1)
-        if row:
-            db.delete(row)

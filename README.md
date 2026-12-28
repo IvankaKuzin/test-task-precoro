@@ -81,14 +81,52 @@ Open http://localhost:8000 and connect to Xero. API docs are at http://localhost
   "issue_date": "2026-12-01",
   "due_date": "2026-12-31",
   "url": "https://precoro.example/invoices/73015",
-  "sum": "949.50",
+  "note": "Office refurbishment, December",
+  "net_sum": "1287.50",
+  "tax_sum": "0.00",
+  "sum": "1287.50",
   "items": [
     {
+      "id": 501,
       "name": "Ergonomic office chair",
       "description": "Model K2, black",
       "quantity": "5",
       "price": "189.90",
-      "custom_fields": [{"custom_field_id": 12, "option_id": 1}]
+      "net_sum": "949.50",
+      "custom_fields": [
+        {
+          "custom_field_id": 12,
+          "option_id": 1
+        }
+      ]
+    },
+    {
+      "id": 502,
+      "name": "Printer paper A4",
+      "description": "Box of 5 reams",
+      "quantity": "8",
+      "price": "32.25",
+      "net_sum": "258.00",
+      "custom_fields": [
+        {
+          "custom_field_id": 12,
+          "option_id": 2
+        }
+      ]
+    },
+    {
+      "id": 503,
+      "name": "Delivery and assembly",
+      "description": null,
+      "quantity": "2.5",
+      "price": "32.00",
+      "net_sum": "80.00",
+      "custom_fields": [
+        {
+          "custom_field_id": 12,
+          "option_id": 1
+        }
+      ]
     }
   ]
 }
@@ -129,9 +167,12 @@ python -m pytest tests
 
 ```
 app/
-  main.py       application factory
+  main.py       application factory, shared objects
+  deps.py       what endpoints get through Depends
+  tokens.py     saved connection and token encryption
+  xero_routes.py  connect and disconnect endpoints
   config.py     settings from environment
-  db.py         models and database access
+  db.py         models
   xero.py       OAuth and the Xero API client
   suppliers.py  contact import
   accounts.py   account import
@@ -144,6 +185,28 @@ tests/          tests and fake Xero
 
 - One connected organisation at a time, and the app has no user authentication.
 - An invoice without a `url` can overwrite another bill with the same number and supplier after an unclear failure.
-- Many simultaneous sends can exhaust the database connection pool.
-- Invoice or supplier IDs of 2³¹ or more cause a server error.
 - While a send is running, its status reads `failed`.
+
+## Decisions
+
+- Tokens are encrypted with Fernet. The key comes from the environment.
+- A row lock makes sure only one request refreshes the tokens.
+- Links are stored per Xero organisation, so changing organisation can't mix records.
+- A session factory is injected, not one session, because a request uses several short transactions.
+- A voided bill is recreated only with `replace_voided=true`.
+
+## Questions I would have asked
+
+- Should a voided bill be recreated automatically?
+- What should happen to an imported account that is later archived in Xero?
+- Should a total mismatch mark the invoice as failed?
+
+## With more time
+
+- User authentication.
+- Sending in the background, with a "sending" status.
+- A job that checks unfinished attempts.
+
+## If the app crashes right after Xero creates the bill
+
+The attempt is saved before the call, marked "maybe created", with the contact, number and URL. The next send looks for that bill in Xero and updates it instead of creating another. If the number or URL was changed in Xero in the meantime, the app may miss it.

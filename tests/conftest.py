@@ -1,4 +1,4 @@
-"""Fixtures. If your app differs from the assumed contract, edit the ADAPT block only."""
+"""Shared fixtures and helpers for the tests."""
 import importlib
 import os
 import sys
@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from fake_xero import CLIENT_ID, CLIENT_SECRET, FakeXero
 
-# ---------------- ADAPT ----------------
+# ---- the app's endpoints and settings ----
 APP_FACTORY = "app.main:create_app"
 CONNECT, CALLBACK = "/xero/connect", "/xero/callback"
 STATUS, DISCONNECT = "/xero/status", "/xero/disconnect"
@@ -50,7 +50,6 @@ def prepare_database(database_url):
     command.upgrade(Config("alembic.ini"), "head")
 
 
-# Response shapes. Each helper returns what the tests read; map your fields here.
 def contacts_page(client, page=1):
     """-> ([{contact_id, name, imported}], has_more)"""
     response = client.get(CONTACTS, params={"page": page})
@@ -88,14 +87,6 @@ def send_invoice(client, document):
     return response.json()
 
 
-def missing(response):
-    """What a refused send names as not imported.
-    Assumed body: {"missing": [{"type": "supplier", "supplier_id": 9},
-                               {"type": "account", "item_id": 502, "option_id": 9}]}
-    -> {("supplier", 9), ("account", 502, 9)}"""
-    return {("supplier", m["supplier_id"]) if m["type"] == "supplier"
-            else ("account", m["item_id"], m["option_id"])
-            for m in response.json()["missing"]}
 # ---------------------------------------
 
 
